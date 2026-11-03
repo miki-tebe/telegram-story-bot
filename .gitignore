@@ -1,0 +1,16 @@
+node_modules/
+.cloudflare/
+.wrangler/
+dist/
+.dev.vars
+.env
+.env.*
+!.env.example
+coverage/
+*.log
+.DS_Store
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+gitleaks-report.*

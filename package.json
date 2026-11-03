@@ -1,0 +1,40 @@
+{
+  "name": "telegram-story-bot",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram public story downloader on Cloudflare Workers",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "typecheck": "cf workers types && tsc",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "webhook": "node --env-file=.dev.vars scripts/webhook.mjs",
+    "login": "node --env-file=.dev.vars scripts/login.mjs",
+    "test:runtime": "cf build --mode telegram && node --test test/runtime.test.mjs"
+  },
+  "dependencies": {
+    "teleproto": "1.232.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "beta",
+    "@types/node": "^22.0.0",
+    "cf": "^1.0.0-beta.24",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0",
+    "miniflare": "5.20261023.1-beta"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/miki-tebe/telegram-story-bot.git"
+  },
+  "bugs": {
+    "url": "https://github.com/miki-tebe/telegram-story-bot/issues"
+  },
+  "homepage": "https://github.com/miki-tebe/telegram-story-bot#readme"
+}

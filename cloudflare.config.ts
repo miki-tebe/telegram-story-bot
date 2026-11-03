@@ -1,0 +1,19 @@
+import { bindings, defineConfig, exports } from "cf/config";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+const workerName = "telegram-story-bot-preview";
+export default defineConfig(({ mode }) => ({
+  worker: {
+    name: workerName, compatibilityDate: "2026-10-28", entrypoint,
+    observability: { enabled: true },
+    env: {
+      TELEGRAM_ENABLED: bindings.text(mode === "telegram" ? "true" : "false"),
+      ...(mode === "telegram" ? {
+        TELEGRAM_API_ID: bindings.secret(), TELEGRAM_API_HASH: bindings.secret(),
+        TELEGRAM_SESSION: bindings.secret(), TELEGRAM_BOT_TOKEN: bindings.secret(),
+        WEBHOOK_SECRET: bindings.secret(),
+      } : {}),
+      STORY_JOBS: bindings.durableObject({ worker: workerName, exportName: "StoryJobs" }),
+    },
+    exports: { StoryJobs: exports.durableObject({ storage: "sqlite" }) },
+  },
+}));

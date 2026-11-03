@@ -1,0 +1,95 @@
+# Telegram Story Bot
+
+A self-hosted Telegram bot that retrieves active public stories by `@username` or international phone number. Built with TypeScript, teleproto, and Cloudflare Workers with a SQLite Durable Object.
+
+[MIT license](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Publication checklist](docs/PUBLICATION_CHECKLIST.md)
+
+## Features and limits
+
+- Accepts usernames and phone numbers with a country code, such as `+251 911 234 567`. Spaces, parentheses, and hyphens are accepted. Phone discovery depends on Telegram privacy settings.
+- Downloads active public stories accessible to the authenticated Telegram user account. Private stories and older stories saved on the profile are excluded from normal downloads.
+- Streams MP4 videos up to 50 MB into multipart uploads without buffering the entire file. Photos are limited to 10 MB. Unsupported formats and larger files are skipped.
+- Serializes the Telegram user session across regions, deduplicates webhook updates for 24 hours, and checkpoints delivered stories.
+- Processes fresh text messages in private chats, with one pending request per chat and at most 100 globally. Phone lookups are spaced at least three seconds apart.
+- Uses a five-minute request budget. Delivery is best effort: an interrupted upload/checkpoint can cause a duplicate on retry.
+
+### Protected public stories
+
+This version preserves direct downloading and re-uploading of accessible public stories marked `noforwards`. It does not use Telegram's forwarding API. Direct retrieval was verified for one protected public profile video; behavior is not guaranteed for every story or future API changes.
+
+Telegram's [content-protection documentation](https://core.telegram.org/api/content-protection) instructs clients to disable downloads for protected stories. This behavior must be reviewed against Telegram's requirements before publication or distribution. An open-source license does not grant rights to other people's media. See the publication checklist.
+
+## Requirements
+
+- Node.js 22.18 or newer; CI uses Node 22.
+- A Cloudflare account supporting Workers and SQLite Durable Objects.
+- Your own bot token from BotFather, API ID/hash from <https://my.telegram.org>, and a Telegram user session.
+
+The bot token handles replies; the separately authenticated user account retrieves stories. The session provides access to that user account, so use a dedicated account where practical and protect its credentials.
+
+## Install and verify
+
+```sh
+git clone https://github.com/miki-tebe/telegram-story-bot.git
+cd telegram-story-bot
+npm ci
+npm test
+npm run typecheck
+npm run test:runtime
+npm run build
+```
+
+The repository is private during release preparation, so cloning currently requires repository access. Tests and builds need no Telegram or Cloudflare credentials. Runtime tests use workerd and a mocked Telegram API, including a synthetic 50 MB upload; they send no real messages.
+
+`teleproto` is pinned because its lazy runtime parser generation is incompatible with Workers. The Vite adapter in `build/teleproto-codec.mjs` replaces those compiler functions with static closures. Review the adapter and codec/runtime tests before upgrading that dependency. Cloudflare tooling is currently on beta releases; the lockfile records the tested versions.
+
+## Configure Telegram
+
+```sh
+cp .env.example .dev.vars
+chmod 600 .dev.vars
+```
+
+Fill in `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_BOT_TOKEN`. Generate `WEBHOOK_SECRET` with `openssl rand -hex 32`, then run:
+
+```sh
+npm run login
+```
+
+Complete the private interactive phone/code/two-step-password prompts. The helper writes `TELEGRAM_SESSION` directly into `.dev.vars` without printing it. Keep `.dev.vars` outside Git. Never run two instances using the same user session at the same time; authenticate a separate session for a separate deployment.
+
+## Develop and deploy
+
+The Worker name in `cloudflare.config.ts` defaults to `telegram-story-bot-preview` to keep this checkout separate from an existing production installation. Choose a unique name before deploying. No workflow deploys automatically.
+
+```sh
+npx cf auth login
+npm run dev
+npm run deploy
+```
+
+Telegram is disabled by default and no secrets are required. Enable it explicitly after configuring your own credentials:
+
+```sh
+npm run deploy -- --mode telegram --secrets-file .dev.vars
+npm run webhook -- https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev
+```
+
+The webhook script registers `/webhook`, preserves pending updates, and limits delivery to one connection. Test manually with `/start` and an account with an active public story. For configured local development, use `npm run dev -- --mode telegram` with a separate Telegram session. To disable Telegram, redeploy without `--mode telegram`.
+
+When rotating credentials, update `.dev.vars` and redeploy with `--mode telegram --secrets-file .dev.vars`. If `WEBHOOK_SECRET` changes, rerun webhook registration.
+
+## Diagnostics and data handling
+
+- `GET /health` reports Worker health and whether Telegram is enabled; it does not validate credentials.
+- `POST /webhook` requires Telegram's `X-Telegram-Bot-Api-Secret-Token` header and returns 503 when disabled.
+- `GET /status` requires the same secret header and reports queue state and Bot API connectivity. Add `?session=true` for a user-session check or `?stories=USERNAME` for metadata summaries of active stories and up to 20 saved profile stories. Metadata inspection does not download media or mark stories read.
+- Administrator diagnostics require the webhook secret; do not share it with bot users or paste it into command-line arguments, screenshots, public issues, or logs.
+- Queued payloads contain message text (including submitted phone numbers) and chat IDs. Jobs are removed after processing. Deduplication IDs are pruned after 24 hours on the next enqueue. Error codes/timestamps and operational counters can persist in the Durable Object.
+- Media streams through the Worker and Telegram; photos are temporarily buffered. There is no persistent media store or Saved Messages copy. Cloudflare and Telegram still process network traffic and may retain their own operational records.
+
+Operators are responsible for account security, their privacy notice, access policies, and platform requirements. See [SECURITY.md](SECURITY.md) for reporting and credential recovery.
+
+## License and credits
+
+MIT; see [LICENSE](LICENSE). Dependency licenses remain with their respective owners. The teleproto codec adapter is based on teleproto's MIT-licensed implementation; its notice is preserved in [licenses/teleproto-MIT.txt](licenses/teleproto-MIT.txt). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
