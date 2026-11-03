@@ -3,6 +3,7 @@ import { BotApi, BotApiError, acceptsMessage, diagnosticError, friendlyError, is
 import { phoneLookupDelay } from "./peer.ts";
 import { noStoriesReply } from "./stories.ts";
 import { DeliveryJournal } from "./delivery.ts";
+import { ChatProgress, completionText } from "./progress.ts";
 import type { TelegramUpdate } from "./bot.ts";
 import { createClient, downloadStories, inspectStories } from "./telegram.ts";
 import type { TelegramCredentials } from "./telegram.ts";
@@ -56,6 +57,7 @@ export class StoryJobs extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, payload TEXT NOT NULL, sent TEXT NOT NULL DEFAULT '[]', attempts INTEGER NOT NULL DEFAULT 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY, created INTEGER NOT NULL)");
     this.deliveries = new DeliveryJournal(ctx.storage);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS job_progress (job INTEGER PRIMARY KEY, message INTEGER NOT NULL)");
   }
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === "/status") {
@@ -126,6 +128,7 @@ export class StoryJobs extends DurableObject<Env> {
     console.log(JSON.stringify({ event: "job_started", updateId: job.id }));
     const message = (JSON.parse(job.payload) as TelegramUpdate).message!;
     const bot = new BotApi(this.env.TELEGRAM_BOT_TOKEN); let retry = false; let delay = 1000;
+    let progress: ChatProgress | undefined;
     try {
       const text = message.text!.trim();
       if (/^\/(start|help)(?:@\w+)?(?:\s.*)?$/i.test(text)) {
@@ -134,6 +137,12 @@ export class StoryJobs extends DurableObject<Env> {
         const target = storyTargetFrom(text);
         if (!target) await bot.text(message.chat.id, "Send a Telegram @username (for example @telegram) or a phone number with its country code (for example +251 911 234 567).");
         else {
+          const previous = this.ctx.storage.sql.exec<{ message: number }>("SELECT message FROM job_progress WHERE job = ?", job.id).toArray()[0];
+          progress = new ChatProgress(bot, message.chat.id, previous?.message, async (id) => {
+            this.ctx.storage.sql.exec("INSERT OR REPLACE INTO job_progress VALUES (?, ?)", job.id, id);
+            await this.ctx.storage.sync();
+          });
+          await progress.start();
           const sent = JSON.parse(job.sent) as number[];
           const uncertain = this.deliveries.pending(job.id);
           const skip = [...sent, ...uncertain];
@@ -152,13 +161,17 @@ export class StoryJobs extends DurableObject<Env> {
             const wait = phoneLookupDelay(last, Date.now());
             if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
             await this.ctx.storage.put("lastPhoneLookup", Date.now());
+          }, (event) => {
+            if (event.phase === "found") return progress!.stage(`Found ${event.total} ${event.total === 1 ? "story" : "stories"}. Preparing downloads…`, "typing");
+            else {
+              const label = event.phase === "video" ? "Downloading and sending video" : event.phase === "upload_photo" ? "Sending photo" : "Downloading photo";
+              return progress!.stage(`${label} ${event.index} of ${event.total}…`, event.phase === "video" ? "upload_video" : "upload_photo");
+            }
           });
           if (uncertain.length) {
             console.log(JSON.stringify({ event: "upload_retry_skipped", updateId: job.id, count: uncertain.length }));
-            await bot.text(message.chat.id, "An earlier upload was interrupted and may already be in this chat. I skipped resending it to avoid duplicates. If a story is missing, send the username or number again.");
           }
-          if (!result.available && !uncertain.length) await bot.text(message.chat.id, noStoriesReply(result));
-          else if (result.skipped) await bot.text(message.chat.id, `${result.skipped} stories were skipped because their file size or format isn't supported.`);
+          await progress.finish(!result.available && !uncertain.length ? noStoriesReply(result) : completionText(sent.length, result.skipped, uncertain.length));
         }
       }
     } catch (error) {
@@ -167,11 +180,17 @@ export class StoryJobs extends DurableObject<Env> {
       if (error instanceof BotApiError && (error.code === 429 || error.code >= 500) && job.attempts < 2) {
         retry = true; delay = Math.max(5000, error.retryAfter * 1000);
         this.ctx.storage.sql.exec("UPDATE jobs SET attempts = attempts + 1 WHERE id = ?", job.id);
-      } else if (!(error instanceof BotApiError && [400, 401, 403].includes(error.code))) {
-        await bot.text(message.chat.id, friendlyError(error)).catch(() => {});
+        await progress?.finish("Telegram is busy. I'll retry shortly…");
+      } else {
+        if (progress) await progress.finish(friendlyError(error));
+        else if (!(error instanceof BotApiError && [400, 401, 403].includes(error.code))) await bot.text(message.chat.id, friendlyError(error)).catch(() => {});
       }
     } finally {
-      if (!retry) this.deliveries.finish(job.id);
+      await progress?.stop();
+      if (!retry) {
+        this.deliveries.finish(job.id);
+        this.ctx.storage.sql.exec("DELETE FROM job_progress WHERE job = ?", job.id);
+      }
       if (this.ctx.storage.sql.exec("SELECT id FROM jobs LIMIT 1").toArray().length) await this.ctx.storage.setAlarm(Date.now() + delay);
     }
   }

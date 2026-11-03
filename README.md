@@ -11,6 +11,7 @@ A self-hosted Telegram bot that retrieves active public stories by `@username` o
 - Streams MP4 videos up to 50 MB into multipart uploads without buffering the entire file. Photos are limited to 10 MB. Unsupported formats and larger files are skipped.
 - Serializes the Telegram user session across regions, deduplicates webhook updates for 24 hours, and durably reserves each story before uploading. Confirmed deliveries are checkpointed.
 - Processes fresh text messages in private chats, with one pending request per chat and at most 100 globally. Phone lookups are spaced at least three seconds apart.
+- Shows typing while looking up stories and refreshes sending-photo/sending-video indicators during media work. One editable progress message tracks checking, downloading, sending and the final result, and is reused after job retries. Status updates are best effort and do not control media retries.
 - Uses a five-minute request budget. After a reset or lost upload response, the bot skips that uncertain upload on automatic retry and explains how to request it again if it is missing. This favors avoiding duplicate media; a crash before an upload begins can require a manual retry. Telegram uploads do not provide an exactly-once delivery guarantee.
 
 ### Protected public stories
@@ -86,7 +87,7 @@ When rotating credentials, update `.dev.vars` and redeploy with `--mode telegram
 - `GET /status` requires the same secret header and reports queue state and Bot API connectivity. Add `?session=true` for a user-session check or `?stories=USERNAME` for metadata summaries of active stories and up to 20 saved profile stories. Metadata inspection does not download media or mark stories read.
 - Administrator diagnostics require the webhook secret; do not share it with bot users or paste it into command-line arguments, screenshots, public issues, or logs.
 - Logs include update/story IDs for correlating upload attempts, without chat IDs, phone numbers, usernames or media contents.
-- Queued payloads contain message text (including submitted phone numbers) and chat IDs. Jobs and their upload reservations are removed together after processing. Deduplication IDs are pruned after 24 hours on the next enqueue. Error codes/timestamps and operational counters can persist in the Durable Object.
+- Queued payloads contain message text (including submitted phone numbers) and chat IDs. Jobs, upload reservations and stored progress-message IDs are removed after processing. The progress message remains in the Telegram chat with its final status. Deduplication IDs are pruned after 24 hours on the next enqueue. Error codes/timestamps and operational counters can persist in the Durable Object.
 - Media streams through the Worker and Telegram; photos are temporarily buffered. There is no persistent media store or Saved Messages copy. Cloudflare and Telegram still process network traffic and may retain their own operational records.
 
 Operators are responsible for account security, their privacy notice, access policies, and platform requirements. See [SECURITY.md](SECURITY.md) for reporting and credential recovery.

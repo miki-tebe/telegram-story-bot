@@ -13,6 +13,8 @@ export interface TelegramCredentials {
 export const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
 export type StoryMedia = { video: true; chunks: AsyncIterable<Uint8Array>; size: number; signal: AbortSignal }
   | { video: false; data: Uint8Array };
+export type StoryProgress = { phase: "found"; total: number }
+  | { phase: "photo" | "upload_photo" | "video"; index: number; total: number };
 // Authenticated diagnostics return flags and sizes only, never media or captions.
 export async function inspectStories(client: TelegramClient, username: string) {
   const peer = await client.getInputEntity(username);
@@ -50,6 +52,7 @@ export async function downloadStories(
   env: TelegramCredentials, target: StoryTarget, alreadySent: number[],
   deliver: (id: number, media: StoryMedia) => Promise<void>,
   beforePhoneLookup: () => Promise<void>,
+  onProgress: (progress: StoryProgress) => void | Promise<void> = () => {},
 ): Promise<{ available: number; skipped: number; protectedCount: number; nonPublicCount: number; incompleteCount: number }> {
   const client = createClient(env); const deadline = Date.now() + 300_000;
   const abort = new AbortController();
@@ -61,7 +64,9 @@ export async function downloadStories(
       const peer = await resolveStoryPeer(client, target, beforePhoneLookup);
       const result = await client.invoke(new Api.stories.GetPeerStories({ peer }));
       const { downloadable: stories, ...counts } = classifyStories(result.stories.stories);
-      for (const story of stories) {
+      const remaining = stories.filter((story) => !alreadySent.includes(story.id));
+      await onProgress({ phase: "found", total: remaining.length });
+      for (const [index, story] of remaining.entries()) {
         if (alreadySent.includes(story.id)) continue;
         if (Date.now() >= deadline) throw new Error("Story request timed out");
         const media = story.media;
@@ -70,11 +75,13 @@ export async function downloadStories(
         if (!(media instanceof Api.MessageMediaPhoto) && !video) { skipped++; continue; }
         if (video && media instanceof Api.MessageMediaDocument && media.document instanceof Api.Document) {
           if (media.document.size.greater(MAX_VIDEO_BYTES) || media.document.size.lesserOrEquals(0)) { skipped++; continue; }
+          await onProgress({ phase: "video", index: index + 1, total: remaining.length });
           const chunks = client.iterDownload(media, { signal, requestTimeout: 15_000 });
           await deliver(story.id, { video: true, chunks, size: media.document.size.toJSNumber(), signal });
           continue;
         }
         const limit = MAX_PHOTO_BYTES;
+        await onProgress({ phase: "photo", index: index + 1, total: remaining.length });
         const chunks: Buffer[] = []; let bytes = 0;
         for await (const chunk of client.iterDownload(media as Api.MessageMediaPhoto | Api.MessageMediaDocument, {
           signal, requestTimeout: 15_000,
@@ -84,6 +91,7 @@ export async function downloadStories(
           chunks.push(chunk);
         }
         if (!bytes || bytes > limit) { skipped++; continue; }
+        await onProgress({ phase: "upload_photo", index: index + 1, total: remaining.length });
         await deliver(story.id, { video: false, data: Buffer.concat(chunks) });
       }
       return { available: stories.length, skipped, ...counts };

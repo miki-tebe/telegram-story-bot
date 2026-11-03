@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { setTimeout } from "node:timers/promises";
 import { build } from "vite";
+import { fileURLToPath } from "node:url";
 
 test("Cloudflare runtime calls Telegram and processes a webhook through its alarm", async () => {
   const calls = [];
@@ -129,5 +130,55 @@ test("durable upload reservations prevent duplicate sends after interrupted deli
     assert.deepEqual(await run("/server-retry"), { outcome: "uncertain", pending: [10], sent: [] });
     assert.equal(calls.filter((name) => name === "server-test").length, 1, "ambiguous server failures must not trigger another upload");
     assert.deepEqual(await run("/finish"), { pending: [], jobs: 0 });
+  } finally { await mf.dispose(); }
+});
+
+test("story jobs show typing/photo/video actions and edit one progress message", async () => {
+  const bundle = await build({
+    configFile: false, logLevel: "silent",
+    plugins: [{
+      name: "mock-telegram-for-progress", enforce: "pre",
+      resolveId(source, importer) {
+        if (importer?.replaceAll("\\", "/").endsWith("/src/index.ts") && ["./telegram.ts", "./stories.ts", "./peer.ts"].includes(source)) {
+          return fileURLToPath(new URL("./progress-telegram.ts", import.meta.url));
+        }
+      },
+    }],
+    build: { write: false, minify: false, lib: { entry: "test/progress-worker.ts", formats: ["es"] },
+      rollupOptions: { external: ["cloudflare:workers"] } },
+  });
+  const methods = []; const actions = []; const messages = []; const edits = [];
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    name: "progress-test", modules: true,
+    script: (Array.isArray(bundle) ? bundle[0] : bundle).output.find((item) => item.type === "chunk").code,
+    compatibilityDate: "2026-10-28",
+    bindings: { TELEGRAM_ENABLED: "true", TELEGRAM_API_ID: "12345", TELEGRAM_API_HASH: "test", TELEGRAM_SESSION: "test", TELEGRAM_BOT_TOKEN: "test", WEBHOOK_SECRET: "test-secret" },
+    durableObjects: { STORY_JOBS: { className: "StoryJobs", useSQLite: true } },
+    outboundService: async (request) => {
+      const method = new URL(request.url).pathname.split("/").at(-1); methods.push(method);
+      if (method === "sendMessage") { messages.push((await request.json()).text); }
+      else if (method === "editMessageText") { edits.push(await request.json()); }
+      else if (method === "sendChatAction") { const body = await request.json(); assert.equal(body.chat_id, 5); actions.push(body.action); }
+      else if (["sendPhoto", "sendVideo"].includes(method)) await request.arrayBuffer();
+      return Response.json({ ok: true, result: method === "sendChatAction" ? true : { message_id: 88 } });
+    },
+  }));
+  const headers = { "X-Telegram-Bot-Api-Secret-Token": "test-secret" };
+  const update = { update_id: 9, message: { message_id: 1, date: Math.floor(Date.now() / 1000), text: "@telegram", chat: { id: 5, type: "private" } } };
+  const send = () => mf.dispatchFetch("https://bot/webhook", { method: "POST", headers, body: JSON.stringify(update) });
+  try {
+    assert.equal((await send()).status, 200);
+    for (let i = 0; i < 200 && !edits.some(e => e.text === "Done — sent 2 stories."); i++) await setTimeout(25);
+    assert.deepEqual(messages, ["Checking active public stories…"]);
+    assert.ok(edits.some(e => e.text === "Done — sent 2 stories."));
+    assert.ok(edits.every(e => e.message_id === 88 && e.chat_id === 5));
+    assert.ok(actions.includes("typing") && actions.includes("upload_photo") && actions.includes("upload_video"));
+    assert.equal(methods.filter(m => m === "sendPhoto").length, 1);
+    assert.equal(methods.filter(m => m === "sendVideo").length, 1);
+    assert.equal((await send()).status, 200);
+    await setTimeout(100);
+    assert.equal(messages.length, 1, "duplicate updates must not create extra progress messages");
+    const status = await (await mf.dispatchFetch("https://bot/status", { headers })).json();
+    assert.equal(status.pending, 0);
   } finally { await mf.dispose(); }
 });

@@ -59,3 +59,14 @@ test("protected diagnostics redact credentials and bound error length", () => {
   assert.ok(!value.includes("private-session") && !value.includes("private-token"));
   assert.equal(value.length, 300);
 });
+
+test('edits an existing progress message and tolerates Telegram unchanged-text responses', async () => {
+ const mock = async (url: unknown, init?: RequestInit) => {
+  assert.ok(String(url).endsWith('/editMessageText'));
+  assert.deepEqual(JSON.parse(init!.body as string), {chat_id:5,message_id:88,text:'Checking active public stories…'});
+  return Response.json({ok:false,error_code:400,description:'Bad Request: message is not modified'}, {status:400});
+ };
+ await new BotApi('test-token',mock as typeof fetch).editText(5,88,'Checking active public stories…');
+ const failed=async()=>Response.json({ok:false,error_code:400,description:'Bad Request: message to edit not found'},{status:400});
+ await assert.rejects(new BotApi('test-token',failed as typeof fetch).editText(5,88,'Checking'),(e:unknown)=>e instanceof BotApiError&&e.code===400);
+});

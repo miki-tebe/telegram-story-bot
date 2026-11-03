@@ -19,6 +19,7 @@ export function usernameFrom(text: string): string | null {
   return match ? match[1] : null;
 }
 export type StoryTarget = { kind: "username" | "phone"; value: string };
+export type ChatAction = "typing" | "upload_photo" | "upload_video";
 export function storyTargetFrom(text: string): StoryTarget | null {
   const username = usernameFrom(text);
   if (username) return { kind: "username", value: username };
@@ -51,17 +52,24 @@ export class BotApi {
     const response = await this.request(`https://api.telegram.org/bot${this.token}/${method}`, {
       method: "POST", ...init,
     });
-    const result = await response.json() as { ok: boolean; result?: unknown; error_code?: number; parameters?: { retry_after?: number } };
-    if (!response.ok || !result.ok) throw new BotApiError(result.error_code ?? response.status, result.parameters?.retry_after);
+    const result = await response.json() as { ok: boolean; result?: unknown; error_code?: number; description?: string; parameters?: { retry_after?: number } };
+    if (!response.ok || !result.ok) {
+      // A restarted job may edit its saved status to the same text. Telegram
+      // reports that harmless no-op as 400; it isn't a failed progress update.
+      if (method === "editMessageText" && result.error_code === 400 && /message is not modified/i.test(result.description ?? "")) return;
+      throw new BotApiError(result.error_code ?? response.status, result.parameters?.retry_after);
+    }
     return result.result;
   }
-  call(method: string, body: Record<string, unknown> | FormData): Promise<unknown> {
-    return this.send(method, {
-      signal: AbortSignal.timeout(45_000),
+  async call(method: string, body: Record<string, unknown> | FormData, timeoutMs = 45_000): Promise<unknown> {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), timeoutMs);
+    try { return await this.send(method, {
+      signal: abort.signal,
       ...(body instanceof FormData ? { body } : {
         headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
       }),
-    });
+    }); } finally { clearTimeout(timer); }
   }
   async video(chat: number, chunks: AsyncIterable<Uint8Array>, size: number, name: string, signal: AbortSignal) {
     const abort = new AbortController();
@@ -83,7 +91,11 @@ export class BotApi {
       await pump.catch(() => {});
     }
   }
-  text(chat: number, text: string) { return this.call("sendMessage", { chat_id: chat, text }); }
+  text(chat: number, text: string, timeoutMs = 45_000) { return this.call("sendMessage", { chat_id: chat, text }, timeoutMs); }
+  editText(chat: number, message: number, text: string) {
+    return this.call("editMessageText", { chat_id: chat, message_id: message, text }, 3000);
+  }
+  action(chat: number, action: ChatAction) { return this.call("sendChatAction", { chat_id: chat, action }, 2500); }
   media(chat: number, data: Uint8Array, video: boolean, name: string) {
     const form = new FormData(); const field = video ? "video" : "photo";
     form.set("chat_id", String(chat));
