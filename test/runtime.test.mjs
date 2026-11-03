@@ -95,3 +95,39 @@ test("Cloudflare streams a 50 MB video with Content-Length and handles failures"
     assert.ok(failed.generated < 50 * 1024 * 1024, "early rejection must stop the source download");
   } finally { await mf.dispose(); }
 });
+
+test("durable upload reservations prevent duplicate sends after interrupted delivery", async () => {
+  const bundle = await build({
+    configFile: false, logLevel: "silent",
+    build: { write: false, minify: false, lib: { entry: "test/delivery-worker.ts", formats: ["es"] },
+      rollupOptions: { external: ["cloudflare:workers"] } },
+  });
+  const calls = []; let rateLimited = true;
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    modules: true, script: (Array.isArray(bundle) ? bundle[0] : bundle).output.find((item) => item.type === "chunk").code,
+    compatibilityDate: "2026-10-28",
+    durableObjects: { PROBE: { className: "DeliveryProbe", useSQLite: true } },
+    outboundService: async (request) => {
+      const body = await request.json(); calls.push(body.video);
+      if (body.video === "rate-test" && rateLimited) return Response.json({ ok: false, error_code: 429 }, { status: 429 });
+      if (body.video === "server-test") return Response.json({ ok: false, error_code: 500 }, { status: 500 });
+      return Response.json({ ok: true, result: { message_id: 1 } });
+    },
+  }));
+  const run = async (path) => (await mf.dispatchFetch(`https://test${path}`)).json();
+  try {
+    assert.deepEqual(await run("/accepted-interrupted"), { outcome: "REQUEST_FAILED", pending: [7], sent: [] });
+    assert.deepEqual(await run("/retry"), { outcome: "uncertain", pending: [7], sent: [] });
+    assert.equal(calls.length, 1, "a lost response/reset must not send the video again");
+    assert.deepEqual(await run("/confirmed"), { outcome: "sent", pending: [], sent: [8] });
+    assert.deepEqual(await run("/confirmed-retry"), { outcome: "sent", pending: [], sent: [8] });
+    assert.equal(calls.length, 2, "confirmed delivery must not send again either");
+    assert.deepEqual(await run("/rate"), { outcome: "BOT_API_429", pending: [], sent: [] });
+    rateLimited = false;
+    assert.deepEqual(await run("/rate-retry"), { outcome: "sent", pending: [], sent: [9] });
+    assert.deepEqual(await run("/server"), { outcome: "BOT_API_500", pending: [10], sent: [] });
+    assert.deepEqual(await run("/server-retry"), { outcome: "uncertain", pending: [10], sent: [] });
+    assert.equal(calls.filter((name) => name === "server-test").length, 1, "ambiguous server failures must not trigger another upload");
+    assert.deepEqual(await run("/finish"), { pending: [], jobs: 0 });
+  } finally { await mf.dispose(); }
+});

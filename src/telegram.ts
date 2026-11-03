@@ -53,7 +53,7 @@ export async function downloadStories(
 ): Promise<{ available: number; skipped: number; protectedCount: number; nonPublicCount: number; incompleteCount: number }> {
   const client = createClient(env); const deadline = Date.now() + 300_000;
   const abort = new AbortController();
-  const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(300_000)]);
+  const signal = abort.signal;
   let skipped = 0; let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const work = async () => {
@@ -89,7 +89,10 @@ export async function downloadStories(
       return { available: stories.length, skipped, ...counts };
     };
     return await Promise.race([work(), new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("Story request timed out")), 305_000);
+      timer = setTimeout(() => {
+        abort.abort();
+        reject(new Error("Story request timed out"));
+      }, Math.max(1, deadline - Date.now()));
     })]);
   } finally { clearTimeout(timer); abort.abort(); await client.destroy(); }
 }

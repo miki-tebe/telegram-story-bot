@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { BotApi, BotApiError, acceptsMessage, diagnosticError, friendlyError, isUpdate, safeError, storyTargetFrom, usernameFrom } from "./bot.ts";
 import { phoneLookupDelay } from "./peer.ts";
 import { noStoriesReply } from "./stories.ts";
+import { DeliveryJournal } from "./delivery.ts";
 import type { TelegramUpdate } from "./bot.ts";
 import { createClient, downloadStories, inspectStories } from "./telegram.ts";
 import type { TelegramCredentials } from "./telegram.ts";
@@ -49,10 +50,12 @@ export default {
 type Job = { id: number; payload: string; sent: string; attempts: number };
 // A single object serializes uses of the user session across Cloudflare regions.
 export class StoryJobs extends DurableObject<Env> {
+  private deliveries: DeliveryJournal;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, payload TEXT NOT NULL, sent TEXT NOT NULL DEFAULT '[]', attempts INTEGER NOT NULL DEFAULT 0)");
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS seen (id INTEGER PRIMARY KEY, created INTEGER NOT NULL)");
+    this.deliveries = new DeliveryJournal(ctx.storage);
   }
   async fetch(request: Request): Promise<Response> {
     if (new URL(request.url).pathname === "/status") {
@@ -113,14 +116,14 @@ export class StoryJobs extends DurableObject<Env> {
       sql.exec("DELETE FROM seen WHERE created < ?", Date.now() - 86_400_000);
       sql.exec("INSERT INTO jobs (id, chat, payload) VALUES (?, ?, ?)", update.update_id, update.message!.chat.id, JSON.stringify(update));
     });
-    console.log(JSON.stringify({ event: "job_enqueued" }));
+    console.log(JSON.stringify({ event: "job_enqueued", updateId: update.update_id }));
     return new Response("OK");
   }
   async alarm(): Promise<void> {
     if (this.env.TELEGRAM_ENABLED !== "true") return;
     const job = this.ctx.storage.sql.exec<Job>("SELECT id, payload, sent, attempts FROM jobs ORDER BY id LIMIT 1").toArray()[0];
     if (!job) return;
-    console.log(JSON.stringify({ event: "job_started" }));
+    console.log(JSON.stringify({ event: "job_started", updateId: job.id }));
     const message = (JSON.parse(job.payload) as TelegramUpdate).message!;
     const bot = new BotApi(this.env.TELEGRAM_BOT_TOKEN); let retry = false; let delay = 1000;
     try {
@@ -132,10 +135,16 @@ export class StoryJobs extends DurableObject<Env> {
         if (!target) await bot.text(message.chat.id, "Send a Telegram @username (for example @telegram) or a phone number with its country code (for example +251 911 234 567).");
         else {
           const sent = JSON.parse(job.sent) as number[];
-          const result = await downloadStories(this.env, target, sent, async (id, media) => {
-            if (media.video) await bot.video(message.chat.id, media.chunks, media.size, `story_${id}.mp4`, media.signal);
-            else await bot.media(message.chat.id, media.data, false, `story_${id}.jpg`);
-            sent.push(id); this.ctx.storage.sql.exec("UPDATE jobs SET sent = ? WHERE id = ?", JSON.stringify(sent), job.id);
+          const uncertain = this.deliveries.pending(job.id);
+          const skip = [...sent, ...uncertain];
+          const result = await downloadStories(this.env, target, skip, async (id, media) => {
+            await this.deliveries.deliver(job.id, id, sent, async () => {
+              console.log(JSON.stringify({ event: "upload_started", updateId: job.id, storyId: id }));
+              if (media.video) return bot.video(message.chat.id, media.chunks, media.size, `story_${id}.mp4`, media.signal);
+              return bot.media(message.chat.id, media.data, false, `story_${id}.jpg`);
+            });
+            skip.push(id);
+            console.log(JSON.stringify({ event: "upload_confirmed", updateId: job.id, storyId: id }));
           }, async () => {
             // Persist across object restarts and failed requests. The single
             // session queue allows at most one phone lookup every three seconds.
@@ -144,13 +153,17 @@ export class StoryJobs extends DurableObject<Env> {
             if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
             await this.ctx.storage.put("lastPhoneLookup", Date.now());
           });
-          if (!result.available) await bot.text(message.chat.id, noStoriesReply(result));
+          if (uncertain.length) {
+            console.log(JSON.stringify({ event: "upload_retry_skipped", updateId: job.id, count: uncertain.length }));
+            await bot.text(message.chat.id, "An earlier upload was interrupted and may already be in this chat. I skipped resending it to avoid duplicates. If a story is missing, send the username or number again.");
+          }
+          if (!result.available && !uncertain.length) await bot.text(message.chat.id, noStoriesReply(result));
           else if (result.skipped) await bot.text(message.chat.id, `${result.skipped} stories were skipped because their file size or format isn't supported.`);
         }
       }
     } catch (error) {
       await this.ctx.storage.put("lastError", { code: safeError(error), at: Date.now() });
-      console.error(JSON.stringify({ event: "job_failed", code: safeError(error) }));
+      console.error(JSON.stringify({ event: "job_failed", updateId: job.id, code: safeError(error) }));
       if (error instanceof BotApiError && (error.code === 429 || error.code >= 500) && job.attempts < 2) {
         retry = true; delay = Math.max(5000, error.retryAfter * 1000);
         this.ctx.storage.sql.exec("UPDATE jobs SET attempts = attempts + 1 WHERE id = ?", job.id);
@@ -158,7 +171,7 @@ export class StoryJobs extends DurableObject<Env> {
         await bot.text(message.chat.id, friendlyError(error)).catch(() => {});
       }
     } finally {
-      if (!retry) this.ctx.storage.sql.exec("DELETE FROM jobs WHERE id = ?", job.id);
+      if (!retry) this.deliveries.finish(job.id);
       if (this.ctx.storage.sql.exec("SELECT id FROM jobs LIMIT 1").toArray().length) await this.ctx.storage.setAlarm(Date.now() + delay);
     }
   }
