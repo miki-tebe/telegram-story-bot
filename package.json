@@ -11,10 +11,12 @@
     "typecheck": "cf workers types && tsc",
     "test": "node --experimental-strip-types --test test/*.test.ts",
     "webhook": "node --env-file=.dev.vars scripts/webhook.mjs",
+    "commands": "node --env-file=.dev.vars scripts/commands.mjs",
     "login": "node --env-file=.dev.vars scripts/login.mjs",
     "test:runtime": "cf build --mode telegram && node --test test/runtime.test.mjs"
   },
   "dependencies": {
+    "big-integer": "1.6.52",
     "teleproto": "1.232.0"
   },
   "devDependencies": {

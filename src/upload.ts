@@ -2,7 +2,7 @@ export const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 
 // Encode multipart incrementally: only a download chunk and small framing
 // strings are held in memory. Pull-based reads preserve upload backpressure.
-export function videoUpload(chat: number, chunks: AsyncIterable<Uint8Array>, size: number, name: string, signal: AbortSignal) {
+export function videoUpload(chat: number, chunks: AsyncIterable<Uint8Array>, size: number, name: string, signal: AbortSignal, caption?: string) {
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_VIDEO_BYTES) throw new Error("Unsupported video size");
   const boundary = `story_${crypto.randomUUID()}`;
   const filename = name.replace(/[^a-zA-Z0-9_.-]/g, "_");
@@ -10,6 +10,7 @@ export function videoUpload(chat: number, chunks: AsyncIterable<Uint8Array>, siz
   const prefix = encoder.encode(
     `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chat}\r\n`
     + `--${boundary}\r\nContent-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n`
+    + (caption ? `--${boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n${caption}\r\n` : "")
     + `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${filename}"\r\nContent-Type: video/mp4\r\n\r\n`,
   );
   const suffix = encoder.encode(`\r\n--${boundary}--\r\n`);

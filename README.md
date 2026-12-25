@@ -7,7 +7,7 @@ A self-hosted Telegram bot that retrieves active public stories by `@username` o
 ## Features and limits
 
 - Accepts usernames and phone numbers with a country code, such as `+251 911 234 567`. Spaces, parentheses, and hyphens are accepted. Phone discovery depends on Telegram privacy settings.
-- Downloads active public stories accessible to the authenticated Telegram user account. Private stories and older stories saved on the profile are excluded from normal downloads.
+- Downloads active public stories accessible to the authenticated Telegram user account. In private chat, a username or phone number returns active stories. Inline search separately browses public stories saved on a profile.
 - Streams MP4 videos up to 50 MB into multipart uploads without buffering the entire file. Photos are limited to 10 MB. Unsupported formats and larger files are skipped.
 - Serializes the Telegram user session across regions, deduplicates webhook updates for 24 hours, and durably reserves each story before uploading. Confirmed deliveries are checkpointed.
 - Processes fresh text messages in private chats, with one pending request per chat and at most 100 globally. Phone lookups are spaced at least three seconds apart.
@@ -76,7 +76,21 @@ npm run deploy -- --mode telegram --secrets-file .dev.vars
 npm run webhook -- https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev
 ```
 
-The webhook script registers `/webhook`, preserves pending updates, and limits delivery to one connection. Test manually with `/start` and an account with an active public story. For configured local development, use `npm run dev -- --mode telegram` with a separate Telegram session. To disable Telegram, redeploy without `--mode telegram`.
+The webhook script registers `/webhook`, preserves pending updates, limits delivery to one connection, and sets up the private-chat command menu. To refresh just the command menu, run `npm run commands`. Test manually with `/start` and an account with an active public story. For configured local development, use `npm run dev -- --mode telegram` with a separate Telegram session. To disable Telegram, redeploy without `--mode telegram`.
+
+### Quick guide
+
+Open your bot and tap **Start**. Tap **Get active stories** to receive stories here, **Share a story** to pick one for another chat, or **Follow an account** for automatic delivery. **My subscriptions** lets you unfollow with a tap. Send `/help` whenever you want to see the guide again.
+
+### Story subscriptions
+
+Send `/subscribe @username` in the private bot chat to receive active public stories and future posts. The bot checks each watched account every 15 minutes. Use `/subscriptions` to list your subscriptions or `/unsubscribe @username` to stop. Uploads follow the bot's existing size limits. For an oversized file, the bot sends a story link when the account has a public username.
+
+### Inline story search
+
+In BotFather, run `/setinline`, choose your bot, and set a placeholder such as `Enter a Telegram username`. Rerun the webhook command above for an existing installation so Telegram also delivers `inline_query` and `callback_query` updates.
+
+Type `@YOUR_BOT @username` in any chat. Results show the date and file type (Photo · JPEG or Video · MP4), plus a thumbnail when Telegram supplies one. Tap a result to post its card. For an eligible story, **Send here** replaces the card with the file in the same chat via a temporary media URL. Videos over 20 MB, photos over 5 MB, and stories without a known size or thumbnail use a card with **Download in bot**. Inline search lists public stories still saved on the profile and omits saving-protected stories. Telegram keeps expired stories that the owner did not save to their profile in a private archive.
 
 When rotating credentials, update `.dev.vars` and redeploy with `--mode telegram --secrets-file .dev.vars`. If `WEBHOOK_SECRET` changes, rerun webhook registration.
 
@@ -85,10 +99,12 @@ When rotating credentials, update `.dev.vars` and redeploy with `--mode telegram
 - `GET /health` reports Worker health and whether Telegram is enabled; it does not validate credentials.
 - `POST /webhook` requires Telegram's `X-Telegram-Bot-Api-Secret-Token` header and returns 503 when disabled.
 - `GET /status` requires the same secret header and reports queue state and Bot API connectivity. Add `?session=true` for a user-session check or `?stories=USERNAME` for metadata summaries of active stories and up to 20 saved profile stories. Metadata inspection does not download media or mark stories read.
+- Add `?subscriptions=USERNAME` to see the next check time, subscriber count and delivery counts by story and state, without exposing subscriber chat IDs.
 - Administrator diagnostics require the webhook secret; do not share it with bot users or paste it into command-line arguments, screenshots, public issues, or logs.
 - Logs include update/story IDs for correlating upload attempts, without chat IDs, phone numbers, usernames or media contents.
 - Queued payloads contain message text (including submitted phone numbers) and chat IDs. Jobs, upload reservations and stored progress-message IDs are removed after processing. The progress message remains in the Telegram chat with its final status. Deduplication IDs are pruned after 24 hours on the next enqueue. Error codes/timestamps and operational counters can persist in the Durable Object.
-- Media streams through the Worker and Telegram; photos are temporarily buffered. There is no persistent media store or Saved Messages copy. Cloudflare and Telegram still process network traffic and may retain their own operational records.
+- The Durable Object stores chat IDs, watched usernames and Telegram peer references while subscriptions are active. Delivery records expire with their source stories. The operator should document this storage in their privacy notice.
+- Full story files pass through the Worker without being stored. Inline result references and thumbnails are stored temporarily; anyone with an inline media link can request the public story until the link expires (up to one hour). Cloudflare and Telegram still process network traffic and may retain their own operational records.
 
 Operators are responsible for account security, their privacy notice, access policies, and platform requirements. See [SECURITY.md](SECURITY.md) for reporting and credential recovery.
 

@@ -36,9 +36,7 @@ test("Cloudflare runtime calls Telegram and processes a webhook through its alar
     assert.equal((await send()).status, 200);
     for (let i = 0; i < 100 && !calls.includes("sendMessage"); i++) await setTimeout(25);
     assert.ok(calls.includes("sendMessage"), "alarm must send the welcome response");
-    assert.match(replies[0], /phone number with its country code/);
-    assert.match(replies[0], /privacy settings/);
-    assert.match(replies[0], /including public stories with saving protection/);
+    assert.match(replies[0], /Get active stories in this chat/);
     assert.equal((await send()).status, 200);
     await setTimeout(200);
     assert.equal(calls.filter((method) => method === "sendMessage").length, 1, "duplicate updates must not send twice");
@@ -133,13 +131,15 @@ test("durable upload reservations prevent duplicate sends after interrupted deli
   } finally { await mf.dispose(); }
 });
 
-test("story jobs show typing/photo/video actions and edit one progress message", async () => {
+test("story jobs handle progress, inline results, and scheduled subscriptions", async () => {
   const bundle = await build({
     configFile: false, logLevel: "silent",
     plugins: [{
       name: "mock-telegram-for-progress", enforce: "pre",
       resolveId(source, importer) {
-        if (importer?.replaceAll("\\", "/").endsWith("/src/index.ts") && ["./telegram.ts", "./stories.ts", "./peer.ts"].includes(source)) {
+        const path = importer?.replaceAll("\\", "/");
+        if ((path?.endsWith("/src/index.ts") && ["./telegram.ts", "./stories.ts", "./peer.ts"].includes(source))
+          || ((path?.endsWith("/src/inline.ts") || path?.endsWith("/src/subscriptions.ts")) && source === "./telegram.ts")) {
           return fileURLToPath(new URL("./progress-telegram.ts", import.meta.url));
         }
       },
@@ -147,7 +147,7 @@ test("story jobs show typing/photo/video actions and edit one progress message",
     build: { write: false, minify: false, lib: { entry: "test/progress-worker.ts", formats: ["es"] },
       rollupOptions: { external: ["cloudflare:workers"] } },
   });
-  const methods = []; const actions = []; const messages = []; const edits = [];
+  const methods = []; const actions = []; const messages = []; const edits = []; const inlineAnswers = []; const mediaEdits = []; const keyboards = [];
   const mf = new Miniflare(convertV4MiniflareOptions({
     name: "progress-test", modules: true,
     script: (Array.isArray(bundle) ? bundle[0] : bundle).output.find((item) => item.type === "chunk").code,
@@ -156,7 +156,14 @@ test("story jobs show typing/photo/video actions and edit one progress message",
     durableObjects: { STORY_JOBS: { className: "StoryJobs", useSQLite: true } },
     outboundService: async (request) => {
       const method = new URL(request.url).pathname.split("/").at(-1); methods.push(method);
-      if (method === "sendMessage") { messages.push((await request.json()).text); }
+      if (method === "getMe") return Response.json({ ok: true, result: { username: "test_story_bot" } });
+      if (method === "answerInlineQuery") inlineAnswers.push(await request.json());
+      else if (method === "editMessageMedia") mediaEdits.push(await request.json());
+      else if (method === "sendMessage") {
+        const body = await request.json();
+        messages.push(body.text);
+        if (body.reply_markup) keyboards.push(body.reply_markup.inline_keyboard.flat());
+      }
       else if (method === "editMessageText") { edits.push(await request.json()); }
       else if (method === "sendChatAction") { const body = await request.json(); assert.equal(body.chat_id, 5); actions.push(body.action); }
       else if (["sendPhoto", "sendVideo"].includes(method)) await request.arrayBuffer();
@@ -180,5 +187,108 @@ test("story jobs show typing/photo/video actions and edit one progress message",
     assert.equal(messages.length, 1, "duplicate updates must not create extra progress messages");
     const status = await (await mf.dispatchFetch("https://bot/status", { headers })).json();
     assert.equal(status.pending, 0);
+
+    const inlineUpdate = { update_id: 10, inline_query: { id: "inline-1", query: "@telegram", offset: "" } };
+    const post = (payload, webhookHeaders = headers) => mf.dispatchFetch("https://bot/webhook", {
+      method: "POST", headers: webhookHeaders, body: JSON.stringify(payload),
+    });
+    assert.equal((await post(inlineUpdate, {})).status, 401);
+    assert.equal((await post({ ...inlineUpdate, inline_query: { ...inlineUpdate.inline_query, offset: 1 } })).status, 400);
+    assert.equal((await post(inlineUpdate)).status, 200);
+    assert.equal(inlineAnswers.length, 1);
+    const answer = inlineAnswers[0];
+    assert.equal(answer.inline_query_id, "inline-1");
+    assert.equal(answer.is_personal, true);
+    assert.equal(answer.results.length, 4);
+    const [video, photo, largeVideo, noPreview] = answer.results;
+    assert.match(video.title, /^Video · MP4 · /);
+    assert.match(photo.title, /^Photo · JPEG · /);
+    assert.equal(video.type, "article");
+    assert.equal(photo.type, "article");
+    assert.equal(largeVideo.reply_markup.inline_keyboard[0][0].text, "Download in bot");
+    assert.equal(largeVideo.type, "article");
+    assert.equal(noPreview.type, "article");
+    assert.equal(noPreview.thumbnail_url, undefined);
+    for (const [index, result, kind, mime, bytes] of [
+      [0, video, "video", "video/mp4", [1, 2, 3, 4]],
+      [1, photo, "photo", "image/jpeg", [255, 216, 255, 217]],
+    ]) {
+      const button = result.reply_markup.inline_keyboard[0][0];
+      assert.equal(button.text, "Send here");
+      const inlineMessage = `inline-message-${index}`;
+      assert.equal((await post({ update_id: 20 + index, callback_query: {
+        id: `callback-${index}`, inline_message_id: inlineMessage, data: button.callback_data,
+      } })).status, 200);
+      for (let i = 0; i < 100 && mediaEdits.length <= index; i++) await setTimeout(20);
+      const edit = mediaEdits[index];
+      assert.equal(edit.inline_message_id, inlineMessage);
+      assert.equal(edit.media.type, kind);
+      const file = await mf.dispatchFetch(edit.media.media);
+      assert.equal(file.headers.get("content-type"), mime);
+      assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], bytes);
+    }
+    assert.equal((await mf.dispatchFetch(`https://bot/media/${largeVideo.id}`)).status, 404);
+    const preview = await mf.dispatchFetch(video.thumbnail_url);
+    assert.equal(preview.headers.get("content-type"), "image/jpeg");
+    assert.deepEqual([...new Uint8Array(await preview.arrayBuffer())], [255, 216, 255, 217]);
+    const privateLink = new URL(largeVideo.reply_markup.inline_keyboard[0][0].url);
+    assert.equal(privateLink.pathname, "/test_story_bot");
+    const selection = { update_id: 11, message: { ...update.message, text: `/start ${privateLink.searchParams.get("start")}` } };
+    assert.equal((await post(selection)).status, 200);
+    for (let i = 0; i < 200 && !edits.some(e => e.text === "Done — sent 1 story."); i++) await setTimeout(25);
+    assert.ok(edits.some(e => e.text === "Done — sent 1 story."));
+    assert.equal(methods.filter(m => m === "sendPhoto").length, 1, "selection must not send the other story");
+    assert.equal(methods.filter(m => m === "sendVideo").length, 2);
+
+    const command = (id, text) => post({ update_id: id, message: { ...update.message, text } });
+    const waitFor = async (predicate) => {
+      for (let i = 0; i < 200 && !predicate(); i++) await setTimeout(25);
+      assert.ok(predicate());
+    };
+    const photos = () => methods.filter(m => m === "sendPhoto").length;
+    const videos = () => methods.filter(m => m === "sendVideo").length;
+    const tap = (id, data, sender = 5) => post({ update_id: id, callback_query: {
+      id: `menu-${id}`, data, from: { id: sender }, message: { message_id: 88, chat: update.message.chat },
+    } });
+    assert.equal((await command(28, "/start")).status, 200);
+    await waitFor(() => keyboards.length === 1);
+    assert.deepEqual(keyboards[0].map(button => button.text),
+      ["Get active stories", "Share a story", "Follow an account", "My subscriptions", "Help"]);
+    assert.equal(keyboards[0][1].switch_inline_query_chosen_chat.query, "");
+    assert.equal((await command(27, "/help")).status, 200);
+    await waitFor(() => messages.some(text => text.includes("Pick a thumbnail, then tap Send here")));
+    assert.ok(messages.some(text => text.includes("privacy settings") && text.includes("15 minutes")));
+    assert.equal((await tap(29, "menu:follow")).status, 200);
+    await waitFor(() => messages.some(text => text.includes("username you’d like to follow")));
+    assert.equal((await command(30, "telegram")).status, 200);
+    await waitFor(() => photos() === 2);
+    assert.ok(messages.some(text => text.startsWith("Subscribed to @telegram.")));
+    const tick = () => mf.dispatchFetch("https://bot/test-scheduled");
+    assert.equal((await tick()).status, 200);
+    await waitFor(() => videos() === 3);
+    assert.equal(photos(), 2, "a scheduled check must not resend the active story");
+    const statusUrl = "https://bot/status?subscriptions=TeLeGrAm";
+    assert.equal((await mf.dispatchFetch(statusUrl)).status, 401);
+    const subscriptionStatus = async () => (await (await mf.dispatchFetch(statusUrl, { headers })).json()).subscriptionStatus;
+    const [account] = await subscriptionStatus();
+    assert.equal(account.subscribers, 1);
+    assert.deepEqual(account.deliveries, [
+      { story: 1, state: "sent", count: 1 },
+      { story: 2, state: "sent", count: 1 },
+    ]);
+    assert.equal((await tap(31, "menu:list")).status, 200);
+    await waitFor(() => messages.includes("Your subscriptions:\n@renamed_user"));
+    const unfollow = keyboards.at(-1).find(button => button.text === "Unfollow @renamed_user");
+    assert.ok(unfollow);
+    assert.equal((await tap(32, unfollow.callback_data, 6)).status, 200);
+    assert.equal((await command(33, "/subscriptions")).status, 200);
+    await waitFor(() => messages.filter(text => text === "Your subscriptions:\n@renamed_user").length === 2);
+    assert.equal((await tap(34, unfollow.callback_data)).status, 200);
+    await waitFor(() => messages.includes("Unsubscribed from @renamed_user."));
+    assert.deepEqual(await subscriptionStatus(), []);
+    assert.equal((await tick()).status, 200);
+    await setTimeout(250);
+    assert.equal(photos(), 2);
+    assert.equal(videos(), 3);
   } finally { await mf.dispose(); }
 });
