@@ -8,7 +8,7 @@ export default defineConfig(({ mode }) => ({
   worker: {
     name: workerName, compatibilityDate: "2026-10-28", entrypoint,
     ...(mode === "telegram" ? { triggers: [triggers.scheduled({ schedule: "*/15 * * * *" })] } : {}),
-    observability: { enabled: true },
+    observability: { enabled: true, logs: { enabled: true, invocationLogs: false }, traces: { enabled: false } },
     env: {
       TELEGRAM_ENABLED: bindings.text(mode === "telegram" ? "true" : "false"),
       ...(mode === "telegram" ? {

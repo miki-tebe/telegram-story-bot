@@ -16,9 +16,7 @@ A self-hosted Telegram bot that retrieves active public stories by `@username` o
 
 ### Protected public stories
 
-This version preserves direct downloading and re-uploading of accessible public stories marked `noforwards`. It does not use Telegram's forwarding API. Direct retrieval was verified for one protected public profile video; behavior is not guaranteed for every story or future API changes.
-
-Telegram's [content-protection documentation](https://core.telegram.org/api/content-protection) instructs clients to disable downloads for protected stories. This behavior must be reviewed against Telegram's requirements before publication or distribution. An open-source license does not grant rights to other people's media. See the publication checklist.
+Direct requests and subscriptions can download and re-upload accessible public stories marked `noforwards`. Inline search excludes them. The MIT license covers the bot's source code and does not grant rights to the media the bot retrieves.
 
 ## Requirements
 
@@ -40,7 +38,7 @@ npm run test:runtime
 npm run build
 ```
 
-The repository is private during release preparation, so cloning currently requires repository access. Tests and builds need no Telegram or Cloudflare credentials. Runtime tests use workerd and a mocked Telegram API, including a synthetic 50 MB upload; they send no real messages.
+Tests and builds need no Telegram or Cloudflare credentials. Runtime tests use workerd and a mocked Telegram API, including a synthetic 50 MB upload; they send no real messages.
 
 `teleproto` is pinned because its lazy runtime parser generation is incompatible with Workers. The Vite adapter in `build/teleproto-codec.mjs` replaces those compiler functions with static closures. Review the adapter and codec/runtime tests before upgrading that dependency. Cloudflare tooling is currently on beta releases; the lockfile records the tested versions.
 
@@ -110,6 +108,7 @@ When rotating credentials, update `.dev.vars` and redeploy with `--mode telegram
 - Add `?subscriptions=USERNAME` to see the next check time, subscriber count and delivery counts by story and state, without exposing subscriber chat IDs.
 - Administrator diagnostics require the webhook secret; do not share it with bot users or paste it into command-line arguments, screenshots, public issues, or logs.
 - Logs include update/story IDs for correlating upload attempts, without chat IDs, phone numbers, usernames or media contents.
+- The default Worker configuration disables automatic invocation logs and tracing to reduce exposure of temporary media links and usernames in request URLs. Application logs remain enabled.
 - Queued payloads contain message text (including submitted phone numbers) and chat IDs. Jobs, upload reservations and stored progress-message IDs are removed after processing. The progress message remains in the Telegram chat with its final status. Deduplication IDs are pruned after 24 hours on the next enqueue. Error codes/timestamps and operational counters can persist in the Durable Object.
 - The Durable Object stores chat IDs, watched usernames and Telegram peer references while subscriptions are active. Delivery records expire with their source stories. The operator should document this storage in their privacy notice.
 - Full story files pass through the Worker without being stored. Inline result references and thumbnails are stored temporarily; anyone with an inline media link can request the public story until the link expires (up to one hour). Cloudflare and Telegram still process network traffic and may retain their own operational records.

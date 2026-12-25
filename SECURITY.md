@@ -8,7 +8,7 @@ Include the affected commit/version, expected and actual behavior, impact, and a
 
 ## Credentials and deployment
 
-`.dev.vars` and Telegram session files are ignored by Git. Keep them private with restrictive filesystem permissions. A Telegram user session can provide broad account access; a bot token controls the bot. The webhook secret also authorizes administrator diagnostics.
+`.dev.vars`, its `.dev.vars.*` variants, and Telegram session files are ignored by Git. Keep them private with restrictive filesystem permissions. A Telegram user session can provide broad account access; a bot token controls the bot. The webhook secret also authorizes administrator diagnostics.
 
 Use a dedicated account/session for each live deployment, HTTPS webhook endpoints, and a strong random webhook secret. Do not run another instance with the same session while a Worker uses it. Never print authenticated Bot API URLs or secret-bearing command arguments.
 
