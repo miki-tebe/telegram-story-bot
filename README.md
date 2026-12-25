@@ -61,7 +61,7 @@ Complete the private interactive phone/code/two-step-password prompts. The helpe
 
 ## Develop and deploy
 
-The Worker name in `cloudflare.config.ts` defaults to `telegram-story-bot-preview` to keep this checkout separate from an existing production installation. Choose a unique name before deploying. No workflow deploys automatically.
+The Worker name defaults to `telegram-story-bot-preview`. Set `STORY_BOT_WORKER_NAME` to choose a unique name or to explicitly target an existing Worker. No workflow deploys automatically.
 
 ```sh
 npx cf auth login
@@ -77,6 +77,14 @@ npm run webhook -- https://YOUR-WORKER.YOUR-SUBDOMAIN.workers.dev
 ```
 
 The webhook script registers `/webhook`, preserves pending updates, limits delivery to one connection, and sets up the private-chat command menu. To refresh just the command menu, run `npm run commands`. Test manually with `/start` and an account with an active public story. For configured local development, use `npm run dev -- --mode telegram` with a separate Telegram session. To disable Telegram, redeploy without `--mode telegram`.
+
+For a code-only update to an existing installation that already has its secrets configured, select the same Worker in the same Cloudflare account:
+
+```sh
+STORY_BOT_WORKER_NAME=YOUR-EXISTING-WORKER npm run deploy -- --mode telegram --no-provision
+```
+
+Omit `--secrets-file` to keep the existing secrets. Keep the `StoryJobs` Durable Object class and its binding unchanged to retain subscriptions. If the Worker URL stays the same and the webhook already accepts message, inline-query, and callback-query updates, there is no need to register it again.
 
 ### Quick guide
 

@@ -1,6 +1,9 @@
 import { bindings, defineConfig, exports, triggers } from "cf/config";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
-const workerName = "telegram-story-bot-preview";
+const workerName = process.env.STORY_BOT_WORKER_NAME ?? "telegram-story-bot-preview";
+if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(workerName)) {
+  throw new Error("STORY_BOT_WORKER_NAME must be a valid Cloudflare Worker name.");
+}
 export default defineConfig(({ mode }) => ({
   worker: {
     name: workerName, compatibilityDate: "2026-10-28", entrypoint,
